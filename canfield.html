@@ -78,7 +78,7 @@
 
   /* ---------- board ---------- */
   #stage{ position:fixed; inset:0; z-index:10; display:flex; align-items:center; justify-content:center; }
-  #board{ position:relative; transform-origin:center center; }
+  #board{ position:relative; transform-origin:center center; touch-action:none; }
   #cards{ position:absolute; inset:0; }
 
   .slot{ position:absolute; width:var(--cw); height:var(--ch); border-radius:9px;
@@ -132,6 +132,14 @@
   .court-mark .court-suit{ font-family:'Cormorant Garamond',serif; font-weight:700; font-size:30px; }
   .card.hint{ animation:hintpulse .8s ease-in-out 2; }
   @keyframes hintpulse{ 50%{ box-shadow:0 4px 9px rgba(0,0,0,.5), 0 0 26px 4px var(--gold); } }
+  .card{ touch-action:none; }
+  /* keyboard / controller focus + selection */
+  .slot.kfocus{ border-color:var(--azure); border-style:solid;
+    box-shadow: inset 0 2px 10px rgba(0,0,0,.5), 0 0 0 2px var(--azure), 0 0 24px rgba(103,210,255,.7); }
+  .slot.kfocus.ok{ border-color:#6be29a; box-shadow: inset 0 2px 10px rgba(0,0,0,.5), 0 0 0 2px #6be29a, 0 0 24px rgba(107,226,154,.85); }
+  .slot.kfocus.bad{ border-color:#e2746b; box-shadow: inset 0 2px 10px rgba(0,0,0,.5), 0 0 0 2px #e2746b, 0 0 18px rgba(226,116,107,.6); }
+  .card.kfocus{ box-shadow:0 4px 9px rgba(0,0,0,.5), 0 0 0 3px var(--azure), 0 0 24px rgba(103,210,255,.85); }
+  .card.held{ z-index:3000; box-shadow:0 18px 36px rgba(0,0,0,.6), 0 0 0 3px var(--gold), 0 0 28px rgba(230,194,112,.85); }
 
   /* win canvas */
   #winCanvas{ position:fixed; inset:0; z-index:30; pointer-events:none; }
@@ -446,11 +454,13 @@ function ensureCard(c){
   requestAnimationFrame(()=>requestAnimationFrame(()=>{ if(el[c.id]===d) d.classList.remove('no-anim'); }));
   return d;
 }
+let pos={};   // card id -> {x,y} board-local coordinates (source of truth for drag anchoring)
 function place(c, x, y, z){
   const d=ensureCard(c);
   d.style.transform=`translate(${x}px,${y}px)`;
   d.style.zIndex=z;
   d.classList.toggle('up', !!c.up);
+  pos[c.id]={x,y};
 }
 function render(){
   ensureSlots();
@@ -480,6 +490,7 @@ function render(){
     S.tab[t].forEach((c,i)=>{ place(c, colX(TAB_COL+t), y, 400+t*40+i); y += c.up?FAN_UP:FAN_DN; });
   }
   fitBoard();
+  applyFocus();
 }
 function updateHUD(){
   $('#sScore').textContent=S.score;
@@ -517,18 +528,22 @@ cardsEl.addEventListener('pointerdown', e=>{
   if(loc.type==='stock'){ e.preventDefault(); dealStock(); return; }
   const group=grabGroup(loc); if(!group) return;
   e.preventDefault();
+  cancelKeyboardSelection(); // mouse/touch takes over from any keyboard selection
   const startRect=cardEl.getBoundingClientRect();
-  const baseRect=boardEl.getBoundingClientRect();
   const sc=startRect.width/CW; // current board scale
+  // Anchor positions come from the pos map (board coords), NOT from parsing the
+  // inline transform — the browser rewrites "translate(Xpx,Ypx)" to include a space
+  // after the comma, which broke the old regex and snapped every drag to (0,0).
   drag={ loc, group, sc, moved:0,
-         px:e.clientX, py:e.clientY,
-         offX:e.clientX-startRect.left, offY:e.clientY-startRect.top,
+         px:e.clientX, py:e.clientY, pointerId:e.pointerId,
          els:group.map(c=>el[c.id]),
-         baseT:group.map(c=>{ const m=el[c.id].style.transform.match(/translate\(([-\d.]+)px,([-\d.]+)px\)/); return m?{x:+m[1],y:+m[2]}:{x:0,y:0}; }) };
+         baseT:group.map(c=> ({x:(pos[c.id]||{x:0,y:0}).x, y:(pos[c.id]||{x:0,y:0}).y})) };
   drag.els.forEach((d,i)=>{ d.classList.add('dragging'); d.style.zIndex=2000+i; });
+  try{ cardEl.setPointerCapture(e.pointerId); }catch(_){}
   burstAt(e.clientX, e.clientY, .6);
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp, {once:true});
+  window.addEventListener('pointercancel', onUp, {once:true});
 });
 function onMove(e){
   if(!drag) return;
@@ -595,6 +610,8 @@ function newGame(keepDraw){
   // clear win fx
   $('#winMsg').style.display='none'; const wc=$('#winCanvas'); wc.getContext('2d').clearRect(0,0,wc.width,wc.height);
   winRunning=false;
+  // reset transient interaction state
+  sel=null; pos={}; focus={row:1,i:0,depth:0};
   // remove stray card elements
   Object.values(el).forEach(e=>e.remove()); el={};
   render(); updateHUD();
@@ -612,12 +629,155 @@ $('#btnAuto').onclick=autoToFoundations;
 $('#btnDraw').onclick=()=>{ S.drawMode = S.drawMode===3?1:3; updateHUD(); render(); toast('Draw '+S.drawMode); };
 $('#btnWinNew').onclick=()=>newGame(true);
 window.addEventListener('resize', fitBoard);
+/* ============================================================= */
+/*  KEYBOARD + CONTROLLER  (shared focus-cursor scheme)           */
+/* ============================================================= */
+/* A focus cursor highlights a pile (and, in the tableau, a card). Enter/A picks
+   up the card or run under the cursor; move the cursor to a destination and
+   Enter/A drops it. Esc/B cancels. [ ] (or bumpers) extend/shrink a tableau run.
+   The same code path serves arrow keys, WASD, and a gamepad. */
+const TOP_ORDER=['res','stk','wst','f0','f1','f2','f3'];
+const TOP_COL={res:RES_COL,stk:STK_COL,wst:WST_COL,f0:FND_COL,f1:FND_COL+1,f2:FND_COL+2,f3:FND_COL+3};
+const TAB_COLN=[TAB_COL,TAB_COL+1,TAB_COL+2,TAB_COL+3];
+let focus={row:1,i:0,depth:0};   // row0=top piles, row1=tableau
+let sel=null;                    // {srcType,srcIdx,group:[...]}
+let navMode=false;               // show focus ring only once keyboard/pad is used
+let toldControls=false;
+
+function pileOfFocus(){
+  if(focus.row===0){ const k=TOP_ORDER[focus.i];
+    return k==='res'?{type:'reserve',idx:0,key:k}: k==='stk'?{type:'stock',idx:0,key:k}:
+           k==='wst'?{type:'waste',idx:0,key:k}:{type:'found',idx:+k[1],key:k}; }
+  return {type:'tab',idx:focus.i,key:'t'+focus.i};
+}
+function colOfFocus(){ return focus.row===0?TOP_COL[TOP_ORDER[focus.i]]:TAB_COLN[focus.i]; }
+function clampFocus(){
+  if(focus.row===0) focus.i=Math.max(0,Math.min(TOP_ORDER.length-1,focus.i));
+  else { focus.i=Math.max(0,Math.min(3,focus.i));
+    const len=S.tab[focus.i].length; focus.depth = len? Math.max(0,Math.min(len-1,focus.depth)) : 0; }
+}
+function nearestByCol(targetCol, cols){ let best=0,bd=1e9; cols.forEach((c,i)=>{const d=Math.abs(c-targetCol); if(d<bd){bd=d;best=i;}}); return best; }
+function flagNav(){ navMode=true; if(!toldControls){ toldControls=true; toast('Arrows move · Enter grab/drop · Esc cancel · [ ] resize run'); } }
+function moveFocus(dx,dy){
+  flagNav();
+  if(dy<0 && focus.row===1){ const col=colOfFocus(); focus.row=0; focus.i=nearestByCol(col, TOP_ORDER.map(k=>TOP_COL[k])); }
+  else if(dy>0 && focus.row===0){ const col=colOfFocus(); focus.row=1; focus.i=nearestByCol(col,TAB_COLN); focus.depth=Math.max(0,S.tab[focus.i].length-1); }
+  if(dx){ focus.i+=dx; clampFocus(); if(focus.row===1) focus.depth=Math.max(0,S.tab[focus.i].length-1); }
+  clampFocus(); applyFocus();
+}
+function adjustDepth(delta){ // -1 extend selection upward (more cards), +1 shrink
+  flagNav();
+  if(sel||focus.row!==1) return;
+  const pile=S.tab[focus.i]; if(!pile.length) return;
+  const nd=Math.max(0,Math.min(pile.length-1,focus.depth+delta));
+  if(isRun(pile.slice(nd))){ focus.depth=nd; applyFocus(); }
+}
+function dropTargetOK(f){
+  if(!sel) return false;
+  if(f.type==='found') return sel.group.length===1 && canFound(sel.group[0],f.idx);
+  if(f.type==='tab')  return !(sel.srcType==='tab'&&sel.srcIdx===f.idx) && canTab(sel.group[0],f.idx);
+  return false;
+}
+function focusAction(){
+  flagNav(); const f=pileOfFocus();
+  if(sel){
+    if(dropTargetOK(f)){ const loc={type:sel.srcType,idx:sel.srcIdx}, grp=sel.group; sel=null;
+      commitMove(loc,grp,f.type,f.idx,centerOf(rectOf(f.key))); clampFocus(); applyFocus(); }
+    else if(f.type===sel.srcType && f.idx===sel.srcIdx){ sel=null; render(); }   // drop back = cancel
+    else toast("Can't place there");
+    return;
+  }
+  if(f.type==='stock'){ dealStock(); clampFocus(); applyFocus(); return; }
+  if(f.type==='found'){ const p=S.found[f.idx]; p.length? sel={srcType:'found',srcIdx:f.idx,group:[p[p.length-1]]} : toast('Empty'); applyFocus(); return; }
+  if(f.type==='reserve'){ S.reserve.length? sel={srcType:'reserve',srcIdx:0,group:[S.reserve[S.reserve.length-1]]} : toast('Reserve empty'); applyFocus(); return; }
+  if(f.type==='waste'){ S.waste.length? sel={srcType:'waste',srcIdx:0,group:[S.waste[S.waste.length-1]]} : toast('Waste empty'); applyFocus(); return; }
+  if(f.type==='tab'){ const pile=S.tab[f.idx]; if(!pile.length){ toast('Empty column'); return; }
+    const grp=pile.slice(focus.depth); if(!isRun(grp)){ toast('Not a movable run'); return; }
+    sel={srcType:'tab',srcIdx:f.idx,group:grp}; applyFocus(); }
+}
+function focusCancel(){ if(sel){ sel=null; render(); } }
+function cancelKeyboardSelection(){ navMode=false; if(sel){ sel=null; render(); } }
+function focusToFoundation(){
+  flagNav(); if(sel) return; const f=pileOfFocus(); let card=null;
+  if(f.type==='reserve'&&S.reserve.length) card=S.reserve[S.reserve.length-1];
+  else if(f.type==='waste'&&S.waste.length) card=S.waste[S.waste.length-1];
+  else if(f.type==='found'&&S.found[f.idx].length) card=S.found[f.idx][S.found[f.idx].length-1];
+  else if(f.type==='tab'&&S.tab[f.idx].length) card=S.tab[f.idx][S.tab[f.idx].length-1];
+  if(card){ if(!tryFoundation(card)) toast('No foundation for that'); clampFocus(); applyFocus(); }
+}
+function destBoardPos(f){
+  if(f.type==='found') return {x:colX(FND_COL+f.idx), y:TOPY + S.found[f.idx].length*0.25};
+  const p=S.tab[f.idx];
+  if(!p.length) return {x:colX(TAB_COL+f.idx), y:TABY};
+  const last=p[p.length-1]; return {x:colX(TAB_COL+f.idx), y:(pos[last.id]?pos[last.id].y:TABY)+FAN_UP};
+}
+function applyFocus(){
+  document.querySelectorAll('.slot.kfocus').forEach(s=>s.classList.remove('kfocus','ok','bad'));
+  Object.values(el).forEach(e=>e.classList.remove('kfocus','held'));
+  if(!navMode) return;
+  clampFocus(); const f=pileOfFocus();
+  if(sel){
+    const ok = dropTargetOK(f) || (f.type===sel.srcType && f.idx===sel.srcIdx);
+    if(slots[f.key]) slots[f.key].classList.add('kfocus', ok?'ok':'bad');
+    const base=destBoardPos(f);
+    sel.group.forEach((c,i)=>{ const d=el[c.id]; if(!d) return; d.classList.add('held');
+      d.style.zIndex=3000+i; d.style.transform=`translate(${base.x}px,${base.y-10+i*FAN_UP}px)`; });
+  } else {
+    let id=null; const p = f.type==='tab'?S.tab[f.idx]: f.type==='found'?S.found[f.idx]:
+                          f.type==='reserve'?S.reserve: f.type==='waste'?S.waste: S.stock;
+    if(p.length) id = f.type==='tab'? p[Math.min(focus.depth,p.length-1)].id : p[p.length-1].id;
+    if(id!=null && el[id]) el[id].classList.add('kfocus');
+    else if(slots[f.key]) slots[f.key].classList.add('kfocus');
+  }
+}
+
 window.addEventListener('keydown', e=>{
-  if(e.key==='u'||e.key==='U') undo();
-  else if(e.key==='n'||e.key==='N') newGame(true);
-  else if(e.key==='h'||e.key==='H') hint();
-  else if(e.key===' '){ e.preventDefault(); dealStock(); }
+  const k=e.key;
+  if(k==='ArrowUp'){ e.preventDefault(); moveFocus(0,-1); return; }
+  if(k==='ArrowDown'){ e.preventDefault(); moveFocus(0,1); return; }
+  if(k==='ArrowLeft'){ e.preventDefault(); moveFocus(-1,0); return; }
+  if(k==='ArrowRight'){ e.preventDefault(); moveFocus(1,0); return; }
+  if(k==='Enter'){ e.preventDefault(); focusAction(); return; }
+  if(k==='Escape'){ focusCancel(); return; }
+  if(k==='['){ adjustDepth(-1); return; }
+  if(k===']'){ adjustDepth(1); return; }
+  if(k==='f'||k==='F'){ focusToFoundation(); return; }
+  if(k===' '){ e.preventDefault(); if(!sel){ dealStock(); clampFocus(); applyFocus(); } return; }
+  if(k==='u'||k==='U'){ if(!sel){ undo(); clampFocus(); applyFocus(); } return; }
+  if(k==='h'||k==='H'){ if(!sel) hint(); return; }
+  if(k==='a'||k==='A'){ if(!sel){ autoToFoundations(); clampFocus(); applyFocus(); } return; }
+  if(k==='n'||k==='N'){ newGame(true); return; }
 });
+
+/* ---- Gamepad: D-pad/stick navigate; A grab/drop, B cancel, X deal, Y hint,
+        LB/RB resize run, LT undo, RT send-to-foundation, Back auto, Start new ---- */
+let padPrev=[], lastNav=0;
+function pollPad(){
+  const pads=navigator.getGamepads?navigator.getGamepads():[];
+  let gp=null; for(const p of pads){ if(p){ gp=p; break; } }
+  if(gp){
+    const now=performance.now(), b=gp.buttons.map(x=>x.pressed);
+    const hit=i=>b[i]&&!padPrev[i];
+    let nx=0,ny=0; const ax=gp.axes[0]||0, ay=gp.axes[1]||0;
+    if(b[14]||ax<-.55) nx=-1; else if(b[15]||ax>.55) nx=1;
+    if(b[12]||ay<-.55) ny=-1; else if(b[13]||ay>.55) ny=1;
+    if((nx||ny)&&now-lastNav>170){ lastNav=now; if(nx) moveFocus(nx,0); if(ny) moveFocus(0,ny); }
+    if(hit(0)) focusAction();
+    if(hit(1)) focusCancel();
+    if(hit(2)){ if(!sel){ dealStock(); clampFocus(); applyFocus(); } }
+    if(hit(3)){ if(!sel) hint(); }
+    if(hit(4)) adjustDepth(-1);
+    if(hit(5)) adjustDepth(1);
+    if(hit(6)){ if(!sel){ undo(); clampFocus(); applyFocus(); } }
+    if(hit(7)) focusToFoundation();
+    if(hit(8)){ if(!sel){ autoToFoundations(); clampFocus(); applyFocus(); } }
+    if(hit(9)) newGame(true);
+    padPrev=b;
+  }
+  requestAnimationFrame(pollPad);
+}
+window.addEventListener('gamepadconnected', ()=>{ flagNav(); toast('Controller connected'); applyFocus(); });
+requestAnimationFrame(pollPad);
 
 /* ============================================================= */
 /*  PARTICLE FIELD (smoky, reactive)                              */
