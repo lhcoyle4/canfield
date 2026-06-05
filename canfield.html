@@ -530,15 +530,20 @@ cardsEl.addEventListener('pointerdown', e=>{
   e.preventDefault();
   cancelKeyboardSelection(); // mouse/touch takes over from any keyboard selection
   const startRect=cardEl.getBoundingClientRect();
+  const boardRect=boardEl.getBoundingClientRect();
   const sc=startRect.width/CW; // current board scale
-  // Anchor positions come from the pos map (board coords), NOT from parsing the
-  // inline transform — the browser rewrites "translate(Xpx,Ypx)" to include a space
-  // after the comma, which broke the old regex and snapped every drag to (0,0).
+  // Anchor to each card's CURRENT on-screen position (converted to board coords),
+  // not its logical resting slot. Reading the live rect captures a card that is
+  // still mid-deal-animation (e.g. flying stock -> waste); pinning the transform
+  // right below then stops the transition from snapping it to its destination on
+  // grab. This keeps the grab point under the cursor in every case.
   drag={ loc, group, sc, moved:0,
          px:e.clientX, py:e.clientY, pointerId:e.pointerId,
          els:group.map(c=>el[c.id]),
-         baseT:group.map(c=> ({x:(pos[c.id]||{x:0,y:0}).x, y:(pos[c.id]||{x:0,y:0}).y})) };
-  drag.els.forEach((d,i)=>{ d.classList.add('dragging'); d.style.zIndex=2000+i; });
+         baseT:group.map(c=>{ const r=el[c.id].getBoundingClientRect();
+                              return {x:(r.left-boardRect.left)/sc, y:(r.top-boardRect.top)/sc}; }) };
+  drag.els.forEach((d,i)=>{ d.classList.add('dragging'); d.style.zIndex=2000+i;
+    d.style.transform=`translate(${drag.baseT[i].x}px,${drag.baseT[i].y}px)`; });
   try{ cardEl.setPointerCapture(e.pointerId); }catch(_){}
   burstAt(e.clientX, e.clientY, .6);
   window.addEventListener('pointermove', onMove);
