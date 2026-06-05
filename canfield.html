@@ -123,13 +123,13 @@
   .pip .s{ font-size:14px; display:block; margin-top:-1px; }
   .center-s{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
     font-size:42px; color:var(--c); opacity:.92; text-shadow:0 1px 0 rgba(0,0,0,.06); }
-  .card.face-card .center-s{ font-size:40px; opacity:.5; }
-  .card.face-card .court{ position:absolute; inset:9px; border-radius:6px;
-    border:1.5px solid var(--c); opacity:.85;
-    background:repeating-linear-gradient(45deg, rgba(0,0,0,.03) 0 5px, transparent 5px 10px); }
-  .card.face-card .court::after{ content:attr(data-r); position:absolute; inset:0;
-    display:flex; align-items:center; justify-content:center; font-family:'Cinzel'; font-weight:700;
-    font-size:30px; color:var(--c); }
+  /* Face cards: a clean centered monogram (rank over suit). No inset bordered box —
+     that earlier "court frame" looked like a translucent second card laid on top. */
+  .court-mark{ position:absolute; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:2px; color:var(--c);
+    font-family:'Cinzel',serif; font-weight:700; font-size:34px; line-height:.9;
+    text-shadow:0 1px 0 rgba(0,0,0,.05); }
+  .court-mark .court-suit{ font-family:'Cormorant Garamond',serif; font-weight:700; font-size:30px; }
   .card.hint{ animation:hintpulse .8s ease-in-out 2; }
   @keyframes hintpulse{ 50%{ box-shadow:0 4px 9px rgba(0,0,0,.5), 0 0 26px 4px var(--gold); } }
 
@@ -424,7 +424,7 @@ function buildFace(c){
   let h=`<div class="back"></div><div class="face">`;
   h+=`<div class="pip tl"><span class="r">${rs}</span><span class="s">${sc}</span></div>`;
   h+=`<div class="pip br"><span class="r">${rs}</span><span class="s">${sc}</span></div>`;
-  if(face){ h+=`<div class="court" data-r="${rs}"></div><div class="center-s">${sc}</div>`; }
+  if(face){ h+=`<div class="court-mark">${rs}<span class="court-suit">${sc}</span></div>`; }
   else { h+=`<div class="center-s">${sc}</div>`; }
   h+=`</div>`;
   return h;
