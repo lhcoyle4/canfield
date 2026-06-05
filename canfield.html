@@ -432,10 +432,19 @@ function buildFace(c){
 function ensureCard(c){
   if(el[c.id]) return el[c.id];
   const d=document.createElement('div');
-  d.className='card '+(isRed(c)?'red':'black')+(c.r>=11?' face-card':'');
+  // 'no-anim' disables the transition so the card's FIRST placement snaps to its
+  // dealt position instead of sliding out from the board origin (0,0). Without this,
+  // browsers that fire transitions on freshly-inserted nodes show all 52 cards
+  // animating from a single corner pile on New Game — overlapping, shadow-hazed,
+  // and easily mistaken for translucent cards stacked on one another.
+  d.className='card no-anim '+(isRed(c)?'red':'black')+(c.r>=11?' face-card':'');
   d.dataset.id=c.id;
   d.innerHTML=buildFace(c);
-  cardsEl.appendChild(d); el[c.id]=d; return d;
+  cardsEl.appendChild(d); el[c.id]=d;
+  // Re-enable transitions only after the card has painted in place (two frames),
+  // so subsequent player moves still animate smoothly.
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{ if(el[c.id]===d) d.classList.remove('no-anim'); }));
+  return d;
 }
 function place(c, x, y, z){
   const d=ensureCard(c);
